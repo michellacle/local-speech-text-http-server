@@ -591,19 +591,36 @@ class SpeechRequest(BaseModel):
 
 
 def encode_audio(samples, fmt: str) -> bytes:
-    buf = io.BytesIO()
+    """Encode audio without using libsndfile's compressed encoders.
+
+    The installed libsndfile build segfaults after successful MP3/OGG
+    encoding under the service workload. Keep libsndfile for PCM WAV/FLAC,
+    and use ffmpeg for compressed formats so the native encoder lifecycle is
+    isolated in a short-lived subprocess.
+    """
     if fmt == "pcm":
-        pcm = (samples * 32767).astype(np.int16)
-        buf.write(pcm.tobytes())
-    elif fmt == "opus":
-        sf.write(buf, samples, SAMPLE_RATE, format="OGG", subtype="VORBIS")
-    elif fmt == "mp3":
-        sf.write(buf, samples, SAMPLE_RATE, format="MP3")
-    elif fmt == "aac":
-        sf.write(buf, samples, SAMPLE_RATE, format="WAV", subtype="PCM_16")
-    else:
-        sf.write(buf, samples, SAMPLE_RATE, format=fmt.upper())
-    return buf.getvalue()
+        return (samples * 32767).astype(np.int16).tobytes()
+
+    if fmt in {"wav", "flac"}:
+        buf = io.BytesIO()
+        sf.write(buf, samples, SAMPLE_RATE, format=fmt.upper(), subtype="PCM_16" if fmt == "wav" else None)
+        return buf.getvalue()
+
+    compressed = {
+        "mp3": ("libmp3lame", "mp3"),
+        "opus": ("libopus", "ogg"),
+        "aac": ("aac", "adts"),
+    }
+    codec, container = compressed[fmt]
+
+    wav = io.BytesIO()
+    sf.write(wav, samples, SAMPLE_RATE, format="WAV", subtype="PCM_16")
+    result = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "wav", "-i", "pipe:0",
+         "-c:a", codec, "-f", container, "pipe:1"],
+        input=wav.getvalue(), capture_output=True, check=True,
+    )
+    return result.stdout
 
 
 def resolve_voice(name: str) -> str:
