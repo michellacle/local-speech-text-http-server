@@ -1,0 +1,11 @@
+[
+  {"id":"us","lang":"a","text":"Dr. Smith read $12.50 aloud at 3:05."},
+  {"id":"uk","lang":"b","text":"Dr. Smith read £12.50 aloud at 3:05."},
+  {"id":"es","lang":"e","text":"¿Cuesta 12,50 €? Sí, mañana."},
+  {"id":"fr","lang":"f","text":"«Bonjour !» J’ai payé 12,50 €."},
+  {"id":"hi","lang":"h","text":"नमस्ते! यह 42 रुपये है।"},
+  {"id":"it","lang":"i","text":"Ciao! Sono le 10:30, va bene?"},
+  {"id":"ja","lang":"j","text":"今日は12時です。東京へ行きます。"},
+  {"id":"pt","lang":"p","text":"Olá! Paguei R$ 12,50 pelo pão."},
+  {"id":"zh","lang":"z","text":"你好，银行今天10点开门。"}
+]

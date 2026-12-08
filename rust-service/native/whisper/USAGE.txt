@@ -1,0 +1,74 @@
+Linux CUDA transcription preview
+================================
+
+Build with bash rust-service/native/whisper/build.sh, supplying:
+  CT2_ARCHIVE       CTranslate2 v4.7.1 source tarball
+  CT2_LIB           staged libctranslate2-5a650b64.so.4.7.1 (x86-64);
+                    keep its companion libgomp beside it
+  CUDNN_LIB_DIR     CUDA 12 cuDNN 9 library directory (tested 9.10.2.21)
+  CUBLAS_LIB_DIR    CUDA 12 cuBLAS library directory (tested 12.8.4.1)
+
+The pinned native ELF used here can be extracted from the matching CT2
+package without installing Python. Neither build.sh nor the server fetches
+anything. See spikes/whisper/FINDINGS.txt for artifact provenance.
+
+To build the Silero-enabled worker also supply SILERO_MODEL (the Faster-Whisper
+v1.2.1 silero_vad_v6.onnx), ORT_HEADER (ONNX Runtime v1.22.0 C API header),
+and ORT_WHEEL (the pinned v1.22.0 Linux x86-64 onnxruntime_gpu wheel from
+spikes/kokoro/fetch.sh). Build requires unzip and xxd and verifies all three
+checksums. Only native ORT libraries are extracted; the verified graph is
+embedded in the worker. Use target/native-whisper-vad/whisper-worker and keep
+its ort/ libraries beside it. Filtering defaults on for this build; set
+STT_VAD_FILTER=false to disable. A build without the three assets defaults off
+and fails if VAD is explicitly requested. The Silero graph runs on CUDA with
+CPU fallback disabled; host code applies the reference default segmentation.
+
+Run verify-model.sh with the local Systran/faster-whisper-large-v3 snapshot
+at revision edaa852ec7e145841d8ffdb056a99866b5f0a478. Set
+TTS_SST_WHISPER_MODEL to that verified directory and TTS_SST_WHISPER_WORKER
+to the built executable before starting the Rust server. Export the
+LD_LIBRARY_PATH printed by the build and set CUDA_VISIBLE_DEVICES as needed.
+FFmpeg must be on PATH. The model and native libraries are trusted deployment
+inputs; verification is performed at provisioning time, not on each request.
+
+Example:
+  curl -F file=@speech.wav -F language=en -F response_format=verbose_json \
+    http://127.0.0.1:18881/v1/audio/transcriptions
+
+Omit language for model detection, or provide an explicit language code
+from the pinned large-v3 vocabulary (for example es). The model form field
+does not select weights. The default reply is {"text":"..."}; verbose_json adds language,
+language_probability, and decoded duration in seconds. The worker reads mono
+16 kHz float32 little-endian PCM on stdin, and writes language, probability,
+and text separated by the first two newlines. It always uses CUDA FP16.
+STT_BEAM_SIZE defaults to 1, as in the Python server. Set a single digit
+from 1 through 5 to configure deterministic beam search for every window.
+An invalid setting returns HTTP 503; it never starts model inference.
+Build requires zlib development headers. Each window starts with beam
+search at temperature zero; low average log probability or excessive zlib
+compression can trigger up to five CUDA retries at temperatures 0.2–1.0
+(five samples per attempt). A confident no-speech classification prevents
+retries. Sampling is nondeterministic and uses the existing worker deadline.
+STT_CONDITION_ON_PREVIOUS_TEXT defaults off. When enabled, the worker carries
+up to 223 committed tokens into the next window and clears the history
+after fallback above temperature 0.5.
+
+The test target `cargo test --manifest-path rust-service/Cargo.toml --test
+transcription -- --ignored --test-threads=1` needs the Silero-enabled worker
+and eSpeak NG.
+Only run it while holding a nonblocking flock on the repo directory and
+after checking GPU headroom/no competing compute jobs.
+
+Scope: at most 120 seconds of decoded audio, one in-flight STT request, and a
+25 MiB multipart limit. The one-shot worker loads the model once per request.
+On long inputs it commits only closed timestamp segments before the edge of
+a nonfinal window and retries the rest. If no safe boundary is available or
+the 16-window budget is exhausted, HTTP 422 is returned without partial text.
+English, Spanish, digital silence, one boundary-crossing English fixture,
+and speech after a stationary tone are smoke tested. VAD concatenates
+retained speech and reports original decoded duration. This is not
+Faster-Whisper parity: no public timestamps or VAD timestamp restoration;
+the native boundary guard and final-window prompt differ from the reference.
+FFmpeg uses an allowlist of pipe-readable input formats; seek-
+dependent containers may fail. Broader accuracy, GPU scheduling, readiness,
+sustained performance, and crash recovery are not qualified.

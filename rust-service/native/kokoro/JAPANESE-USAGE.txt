@@ -1,0 +1,118 @@
+Native Japanese Cutlet frontend
+===============================
+
+Build with a C++17 compiler, MeCab development headers/library and ICU uc
+development headers/library (Ubuntu: g++, libmecab-dev, libicu-dev).
+Validated with Ubuntu MeCab 0.996-14ubuntu4 and ICU 74.2. From repo root:
+
+  src=rust-service/native/kokoro
+  stage=rust-service/target/japanese-tracer
+  mkdir -p "$stage"
+  g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+    "$src/japanese.cc" "$src/japanese-trace.cc" -lmecab -licuuc \
+    -o "$stage/japanese-trace"
+
+Use full UniDic 3.1.0 (2021-08-31), not unidic-lite or IPADIC:
+
+  curl -fL https://cotonoha-dic.s3-ap-northeast-1.amazonaws.com/unidic-3.1.0.zip \
+    -o "$stage/unidic.zip"
+  (cd "$stage" &&
+    printf '%s\n' '638718c4c63625ab300de4c92c67925d54c0e9e3830009eaa992f29819d59c43  unidic.zip' \
+      | sha256sum -c - &&
+    unzip -q unidic.zip)
+
+Use Python only for the offline export, with Misaki 0.9.4 installed in the
+reference environment. No Japanese extras are needed for this step:
+
+  .venv/bin/python "$src/export-japanese-tables.py" "$stage/tables"
+
+Deploy the verified UniDic directory with its licenses and the exported
+tables directory with its licenses if eventually shipping this frontend.
+The exporter checks the source files' SHA-256. Keep the dictionaries and
+tables trusted and read-only at runtime; native checks are structural, not
+cryptographic. UniDic offers BSD/GPL/LGPL; use BSD and retain its bundled
+notices. MeCab offers BSD-3-Clause/GPL/LGPL; ICU is under Unicode terms
+(retain the respective package copyright notices if redistributing).
+Grouping and kana data are taken from the Apache-2.0 Misaki wheel. The
+adapted Cutlet algorithm carries the MIT and Apache-2.0 licenses in this
+directory. Integer expansion is implemented natively for this subset.
+
+Callable interface
+------------------
+
+  printf '%s\n' '今日は東京へ行きます。' |
+    "$stage/japanese-trace" "$stage/unidic" "$stage/tables"
+
+Exit 0: raw UTF-8 Misaki-style phonemes plus newline. Exit 2: unsupported
+input; exit 1: frontend/asset/I/O failure; exit 64: bad CLI arguments.
+Failure emits a diagnostic to stderr and no phoneme output. Input is one
+UTF-8 chunk on stdin, optionally terminated by a single LF.
+
+C++ callers can include japanese.h and link japanese.cc with -lmecab
+-licuuc, then call:
+
+  kokoro::japanese::phonemize(unidic_dir, tables_dir, utf8_chunk)
+
+The function returns raw UTF-8 phonemes (no trailing LF), throws
+std::invalid_argument for unsupported input, and std::runtime_error for
+frontend failures. Provisioned paths can contain spaces. No global MeCab
+configuration or Python runtime is used. The tracer opens MeCab and
+loads the grouping/kana tables per invocation; it is not throughput-tuned.
+
+To opt in on the Rust speech route, rebuild kokoro-worker using build.sh,
+provision jf_alpha via provision-voice.sh, and install japanese-trace,
+unidic/, and tables/ under "$TTS_SST_KOKORO_VOICES/japanese/".
+Host-local staging links the supplied dictionary and tables, so keep them
+available. The worker selects the voice row from the raw phoneme length
+before filtering out-of-vocabulary symbols, as KPipeline does. Unsupported
+input returns HTTP 422. Five sequential CUDA HTTP comparisons against Python
+matched the WAV contract and durations, including Japanese parentheses that
+exercise the raw-length style row. This is limited fixture evidence.
+
+Supported and rejected inputs
+-----------------------------
+
+Single UTF-8 chunks up to 400 input scalars and 510 raw phoneme scalars.
+Includes contextual UniDic dictionary readings, Cutlet longest group
+matching, kana digraphs/nasals/length/sokuon, NFKC width normalization,
+tested punctuation (known Japanese quotes/full stops/commas are dropped
+as in the pinned reference), and decimal digit runs for integers
+0–9999, including full-width digits. Number expansion is Cutlet-style,
+not context-aware counter grammar. AI is the only allowed Latin word
+and is emitted literally, not pronounced by a separate English G2P.
+
+Rejects complex numeric notation (e.g. signed, decimal, grouped,
+ranges, alphanumeric IDs, and integers with leading zeros), other
+Latin words, emoji, unsupported symbols/kana, unknown MeCab kanji words,
+invalid UTF-8, embedded line breaks/control characters, punctuation-only
+input, and oversize chunks rather than truncating or inventing readings.
+This does not disambiguate proper names written with otherwise known
+kanji and cannot guarantee dictionary readings for unusual names.
+
+Differential check (offline tooling only)
+----------------------------------------
+
+Install Kokoro and Misaki 0.9.4 into the reference environment, plus
+fugashi==1.5.2, jaconv==0.5.0, mojimoji==0.0.13, pyopenjtalk==0.4.1
+and unidic==1.1.0. Do not download an additional Python dictionary.
+
+  curl -fL https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/config.json \
+    -o "$stage/config.json"
+  CUDA_VISIBLE_DEVICES='' .venv/bin/python "$src/compare-japanese.py" \
+    "$stage/japanese-trace" "$stage/unidic" "$stage/tables" "$stage/config.json"
+
+The check runs Kokoro KPipeline(lang_code='j', model=False) and the
+native tracer on the same verified UniDic. It compares exact phoneme
+strings and prints padded model ID sequences computed with the pinned
+KModel vocabulary filter. It also checks explicit unsupported-input
+errors and missing assets with empty stdout. Observed: 16/16 matching
+phoneme strings and model ID sequences, 18/18 input rejections, and a
+separate successful check for missing assets. No GPU or HTTP/audio
+comparison was run in this slice.
+
+The prior four fixtures matched (raw phonemes):
+
+  今日は東京へ行きます。             kʲoː βa toːkʲoː e ikʲimasɨ
+  切手を3枚買いました。             kʲiʔte o saɴ mai kai maɕita
+  「新しい学校」はどこですか？      ataɾaɕiː ɡaʔkoː βa doko desɨ ka?
+  ＡＩでニュースを読みます。        AI de ɲɨːsɨ o jomʲimasɨ

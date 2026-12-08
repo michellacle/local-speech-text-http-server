@@ -1,0 +1,96 @@
+Kokoro feasibility spike — 2026-12-08, Linux x86-64
+
+Decision: do not promote. On retest, the pinned assets passed SHA-256
+verification and ONNX Runtime 1.22.0 loaded the CUDA execution provider with
+cuDNN 9.10.2.21 and cuBLAS 12.8.4.1. Session initialization rejected the
+FP16 graph: ONNX Runtime assigned some nodes to the CPU execution provider
+with CPU fallback disabled. The runtime reported 40 inserted Memcpy nodes
+before rejecting the session. No waveform rendered. This rules out this
+graph/runtime configuration under the strict placement gate; it does not
+rule out a different export or show that the neural compute requires CPU.
+Raw eSpeak is also not a drop-in for the current frontend.
+
+Alternative selected: Kokoro-82M via native LibTorch CUDA
+  * On the RTX 4070 Laptop GPU, an offline TorchScript export of the pinned
+    Python reference weights ran in a native LibTorch 2.12.1+cu130 process
+    with no libpython dependency. No ONNX graph was loaded.
+  * With two token lengths and two speed settings, CUDA output was finite and
+    non-silent. For three phonemes, speeds 1.0 and 1.25 yielded 30600 and
+    24600 samples; five phonemes yielded 33000 and 26400. The final 24 kHz
+    mono PCM was 1.100 seconds. With CUDA hidden, the same binary failed and
+    produced no audio.
+  * The default TorchScript executor failed on a repeated call with
+    "UNSUPPORTED DTYPE: complex"; disabling JIT graph optimization made all
+    four runs pass. This is a prototype compatibility constraint, not a
+    qualified production configuration.
+  * Reproduce with bash spikes/kokoro/run-libtorch-prototype.sh after staging
+    the Python reference dependencies, Kokoro snapshot and checksum-verified
+    af_heart.bin. This tests acoustic inference only, not text/voice parity,
+    unsupported input shapes, or shared GPU headroom with Whisper.
+
+Commands (from the repository root):
+  nvidia-smi --query-gpu=index,name,driver_version,memory.total,memory.used,memory.free --format=csv
+  nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv
+  bash spikes/kokoro/fetch.sh     # provisioning; may take much longer than the spike
+  bash spikes/kokoro/run.sh       # verifies SHA-256s; offline Python-free runtime
+
+ORT CUDA 1.22 needs CUDA 12 and cuDNN 9 userspace libraries discoverable by the
+dynamic loader. Put existing compatible libs on LD_LIBRARY_PATH if needed
+(e.g. the host's cached cuDNN cu12 directory); no packages installed system-wide.
+The wheel supplies three native libraries only; no wheel installation and no
+Python at runtime. The host has a CUDA 12 cuBLAS and a cached cuDNN 9.10.2.21
+cu12 distribution, but their combined compatibility was not exercised.
+Run with SPEED=1.25 WAV_OUT=fast.wav for a separate speed smoke; WAVs default to
+.scratch/. To inspect audio use ffprobe .scratch/smoke.wav (from the spike
+directory). Hand-supplied phonemes and one af_heart voice isolate the graph.
+
+Initial time-boxed runtime evidence:
+  RTX 4070 Laptop GPU, driver 595.84, 8188 MiB total, 23 MiB used, 7785 MiB
+  reported free; no compute apps. GPU not used by this spike.
+  cc -std=c11 -Wall -Wextra -Werror -O2 -I.scratch probe.c -ldl -lm -o .scratch/probe
+  ldd .scratch/probe  # libc and libm, no linked inference library or Python
+  .scratch/probe "$CPU_ORT_125_LIB" .scratch/model.onnx .scratch/af_heart.bin .scratch/smoke.wav 1 50
+  -> exit 1, "CUDA execution provider is not enabled in this build", no WAV.
+  This is a CPU-only-build negative control, not a missing-device test.
+  No full weights or CUDA runtime archive in the time box: serial downloads
+  ~80–100 KiB/s; parallel 4 MiB ranges typically received ~0.8–1 MB in
+  95–100 s and timed out. Neither the 163 MB FP16 graph nor 283 MB wheel
+  completed. No CUDA placement, latency, audio or peak VRAM measurements.
+
+run.sh uses a nonblocking repository-directory flock, checks at least 3 GiB
+free, caps the ORT CUDA arena at 1 GiB and disables CPU EP fallback. The arena
+cap excludes driver/library/workspace allocations, not a 2 GiB process cap.
+Sample nvidia-smi during a retry to verify actual VRAM. If ORT rejects the
+graph because any operators require the CPU EP, record that as a separate
+blocker; do not relax fallback to get a waveform.
+
+Frontend evidence (from spikes/kokoro; provision tokenizer.json first):
+  python reference.py | node frontend.mjs compare .scratch/tokenizer.json
+  # In an isolated offline environment with Misaki 0.9.4 and phonemizer-fork 3.3.2:
+  python reference.py --host-espeak /lib/x86_64-linux-gnu/libespeak-ng.so.1 \
+    /usr/lib/x86_64-linux-gnu/espeak-ng-data \
+    | node frontend.mjs compare .scratch/tokenizer.json
+
+The full Kokoro 0.9.4 reference did not import in the available environment
+(AlbertModel/transitive dependencies). For the second command, cached
+Misaki and phonemizer packages were used read-only, with both candidate and
+reference using host eSpeak NG 1.51. This isolates Misaki's wrapper; it is
+not the bundled eSpeak or a full KPipeline replay.
+
+Exact matches: 0/5 against Misaki EspeakG2P; 4/9 reference lanes unmeasured.
+  Spanish: native says "koma" in 12,50; Misaki keeps comma and question marks.
+  French: native says "virɡyl"; Misaki preserves comma and curly quotes.
+  Hindi: native "baɪ", Misaki "bI"; sentence boundary changes phonemes too.
+  Italian: native tʃ and spoken separator in 10:30; Misaki ʧ and colon.
+  Portuguese: native eɪ/aʊ, Misaki A/W and retained punctuation.
+Candidate out-of-vocab on Japanese (̞, ä) and Mandarin (5, 1); Japanese also
+spelled out Kanji as “Chinese letter.” US/UK English have distinct phonemes
+in the candidate, but Kokoro uses Misaki's English G2P with eSpeak only as a
+fallback. Kokoro uses dedicated JAG2P/ZHG2P for Japanese/Mandarin. None of
+those four was compared with its reference. Chunking, normalization beyond
+these fixtures, voice fidelity, speed, and listening parity remain open.
+
+Next gate: compare the native LibTorch export with eager Kokoro over a
+representative range of inputs, and compare the full pinned offline frontend
+against a deliberate native port (phonemes, chunk boundaries, voice row,
+audio). Measure shared VRAM headroom with Whisper before qualification.

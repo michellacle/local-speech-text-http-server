@@ -1,0 +1,98 @@
+Whisper native feasibility spike — CUDA base and large-v3 smoke passed; parity unverified
+
+Retest with staged native libraries
+  * The Python-free launcher passed on the RTX 4070 Laptop GPU, using headers
+    from the CTranslate2 v4.7.1 source archive and v4.7.1 native library from
+    the package cache, cuDNN 9.10.2.21 and cuBLAS 12.8.4.1.
+  * The ELF dependency check found no libpython or unresolved libraries. CUDA
+    FP16 encoded the synthetic silence and generated tokens with beam 1.
+    The raw no-speech probability was 0.931641; the ungated raw tokens
+    included "you". That is not a wrong service transcript: this probe
+    deliberately does not apply VAD, no-speech gating, or detokenization.
+  * The same runtime also encoded and generated with the pinned large-v3
+    snapshot (128 mel bins, beam 1) on synthetic silence. The raw no-speech
+    probability was 0.708008. This too is a plumbing smoke, not an HTTP or
+    transcription quality result.
+  * Verified SHA-256 identities:
+      CT2 v4.7.1 source archive:
+        64beb499c1e33500a691dfbe10cc5def7b914413c7f7c2830b0e0d8d544a9f7e
+      libctranslate2-5a650b64.so.4.7.1:
+        f67d1930f3f832e7530b3d8c8bb18fcadf9ae7e5f68032a1f4efc5b5acedb56c
+      Cached base model.bin:
+        d01c3014881c9c6f3133c182f3d2887eb6ca1c789a7538c5c007196857a0a6a9
+      Cached large-v3 model.bin:
+        69f74147e3334731bc3a76048724833325d2ec74642fb52620eda87352e3d4f1
+  * To reproduce, set CT2_SOURCE to the unpacked v4.7.1 source, CT2_LIB
+    to the exact library (keep its companion libgomp beside it),
+    CUDNN_LIB_DIR to the CUDA 12 cuDNN lib directory, and LD_LIBRARY_PATH
+    to the CUDA 12 cuBLAS lib directory; run bash spikes/whisper/run-smoke.sh
+    from the repository root. Set WHISPER_MODEL=large-v3 to reproduce that
+    probe once its pinned snapshot is present.
+
+Initial time-boxed attempt
+  * Linux host: RTX 4070 Laptop GPU, driver 595.84, CUDA toolkit 12.0.140;
+    CTranslate2 v4.6.0 smoke source passes g++-12 C++17 syntax checking with
+    pinned headers, and the launcher passes bash -n.
+  * CTranslate2's C++ API exposes Whisper encode, language detection, and
+    generation with beam, sampling, suppression, scores and no-speech options.
+    src/ops/conv1d_gpu.cu throws without WITH_CUDNN. A CUDA-only CT2 build is
+    not sufficient for Whisper even if model loading succeeds.
+  * Source checkout timed out before all submodules finished and before CMake.
+    No cuDNN was found on the loader path. The local-only cuDNN 9.1.0.70
+    payload download timed out (4.3 MB of 665 MB in 170 s), as did the
+    fallback download of the CT2 wheel containing native libraries
+    (1.0 MB of 38.6 MB in 60 s). Neither was installed or used.
+  * Cached multilingual base is available; large-v3 was not cached.
+    No model was loaded on GPU; no CPU substitute or small-model parity claim.
+
+Scope of the smoke
+  * run-smoke.sh checks the ELF dependency closure for missing libraries and
+    libpython, then takes a shared repository-directory flock and checks
+    physical-GPU headroom and active compute PIDs.
+    It uses the pinned cached base model by default, one window, one run,
+    CUDA/FP16 only.
+    Synthetic silence is a plumbing test; optional base mel features let the
+    same path exercise speech. The probe prints raw tokens and engine scores,
+    not the service text or metadata contract.
+
+What release qualification still needs
+  * Match PyAV decode/downmix/resample and Faster-Whisper's 16 kHz, 400 FFT,
+    160 hop, 128-bin Slaney log-mel preprocessing and 30 s feature windows.
+    Match padding, normalization, seek and timestamp splitting, and detokenize
+    with the model tokenizer, not by concatenating raw CT2 pieces.
+  * VAD is on by default. Use the pinned Silero v6 graph with native ONNX
+    Runtime; port the reference 512-sample frame/recurrent state logic,
+    threshold/hysteresis (0.5/0.35), 2 s min silence, 400 ms padding,
+    chunk concatenation and timestamp restoration. Test all-VAD-filtered
+    audio separately; a silence check without VAD is not evidence.
+  * Beam defaults to 1 and must remain configurable. The reference uses the
+    configured beam at temperature zero, then can fall back to sampling with
+    best_of=5. Port compression, log-prob and no-speech gating, token
+    suppression, and previous-text conditioning (off by default; when on,
+    prompt carry and resets above temperature 0.5 must match across windows).
+  * Match language detection on the initial post-VAD window; explicit
+    language skips detection and reports probability 1. Return normalized
+    language code, language_probability and pre-VAD decoded duration for
+    verbose_json; plain response is text only. Match the server's stripped
+    segment joining and verify multilingual and long-form cases.
+  * Compare identical input bytes and identical pinned large-v3 weights,
+    reference and candidate on CUDA/FP16, sequentially with enough VRAM.
+    Exercise speech, silence, explicit/auto language, format/resampling,
+    beam and conditioning toggles; record text, metadata, latency and memory.
+
+Pins resolved (proposed, not asserted to be the current reference environment)
+  * The initial attempt targeted CTranslate2 v4.6.0 commit
+    617405f4b050e994e829d527da6caa0e0030afe7. The retest used v4.7.1;
+    freeze the real Python reference before choosing the release version.
+  * Faster-Whisper v1.2.1 commit 65882eee9f5cdbeeb2d877f1131d48cf241b327d.
+    Silero graph faster_whisper/assets/silero_vad_v6.onnx Git blob
+    9febab9bc0aa5ae2b27e69243d813427212bfb36 (1,245,151 bytes; the
+    download timed out, so SHA-256 of complete bytes was not verified).
+  * Systran/faster-whisper-large-v3 HF revision
+    edaa852ec7e145841d8ffdb056a99866b5f0a478, including config.json,
+    preprocessor_config.json, tokenizer.json, vocabulary.json and model.bin.
+    Hub-reported model.bin LFS SHA-256:
+    69f74147e3334731bc3a76048724833325d2ec74642fb52620eda87352e3d4f1.
+    Hash and verify all local files before qualifying. Record the actual
+    reference CT2, CUDA/cuDNN, PyAV/FFmpeg and ORT versions first; pin the
+    candidate's native build/toolchain and runtime closure too.

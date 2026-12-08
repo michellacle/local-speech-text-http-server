@@ -1,0 +1,13 @@
+{
+  "stt-speech": {
+    "fingerprint": "0124229f4c9b7ecd6f0d646bfab24ec0d3d50cc9ddf5a05a5cd8056e84fd9dd1",
+    "response": {
+      "status": 200,
+      "contentType": "application/json",
+      "disposition": null,
+      "json": {
+        "text": "The quick brown fox jumps over the lazy dog."
+      }
+    }
+  }
+}

@@ -1,0 +1,8 @@
+[package]
+name = "kokoro-mandarin"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+jieba-rs = { version = "=0.7.4", default-features = false }
+regex = "1"

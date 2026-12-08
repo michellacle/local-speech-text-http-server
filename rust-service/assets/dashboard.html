@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>TTS/STT Server</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: 'Segoe UI', system-ui, sans-serif; background: #0d1117; color: #c9d1d9; padding: 20px; }
+        h1 { font-size: 1.8rem; margin-bottom: 8px; color: #58a6ff; }
+        h2 { font-size: 1.2rem; margin-bottom: 12px; color: #58a6ff; border-bottom: 1px solid #30363d; padding-bottom: 6px; }
+        .subtitle { color: #8b949e; margin-bottom: 24px; font-size: 0.9rem; }
+        .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); gap: 20px; margin-bottom: 24px; }
+        .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 16px; }
+        .card.full { grid-column: 1 / -1; }
+        table { width: 100%; border-collapse: collapse; }
+        th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid #21262d; }
+        th { color: #8b949e; font-weight: 600; font-size: 0.85rem; }
+        td { font-size: 0.9rem; }
+        .badge { display: inline-block; padding: 2px 8px; border-radius: 12px; font-size: 0.75rem; }
+        .badge-green { background: #123325; color: #3fb950; }
+        .badge-yellow { background: #3d2e00; color: #d29922; }
+        .badge-blue { background: #0c2d6b; color: #58a6ff; }
+        #log-container, #nvidia-smi { max-height: 400px; overflow-y: auto; font-family: 'Cascadia Code', 'Fira Code', monospace; font-size: 0.8rem; line-height: 1.4; background: #0d1117; border: 1px solid #30363d; border-radius: 6px; padding: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+        #log-container { line-height: 1.6; }
+        .refresh-btn { background: #21262d; border: 1px solid #30363d; color: #c9d1d9; padding: 6px 14px; border-radius: 6px; cursor: pointer; font-size: 0.85rem; margin-bottom: 12px; }
+        .refresh-btn:hover { background: #30363d; }
+        code { background: #1c2128; padding: 2px 6px; border-radius: 4px; font-size: 0.85rem; }
+    </style>
+</head>
+<body>
+    <h1>Kokoro TTS + Whisper STT Server</h1>
+    <p class="subtitle">OpenAI-compatible API endpoints</p>
+    <div class="grid">
+        <div class="card">
+            <h2>API Endpoints</h2>
+            <table>
+                <tr><th>Method</th><th>Endpoint</th><th>Description</th></tr>
+                <tr><td><span class="badge badge-green">POST</span></td><td><code>/v1/audio/speech</code></td><td>Text-to-speech (Kokoro)</td></tr>
+                <tr><td><span class="badge badge-green">POST</span></td><td><code>/v1/audio/transcriptions</code></td><td>Speech-to-text (Whisper)</td></tr>
+                <tr><td><span class="badge badge-blue">GET</span></td><td><code>/v1/models</code></td><td>List available models</td></tr>
+                <tr><td><span class="badge badge-blue">GET</span></td><td><code>/v1/audio/voices</code></td><td>List available voices</td></tr>
+                <tr><td><span class="badge badge-blue">GET</span></td><td><code>/health</code></td><td>Health check</td></tr>
+                <tr><td><span class="badge badge-blue">GET</span></td><td><code>/api/logs</code></td><td>Last 100 log lines (JSON)</td></tr>
+                <tr><td><span class="badge badge-blue">GET</span></td><td><code>/api/nvidia-smi</code></td><td>GPU diagnostics (JSON)</td></tr>
+            </table>
+        </div>
+        <div class="card">
+            <h2>Loaded Models</h2>
+            <table id="models-table">
+                <thead><tr><th>Model</th><th>Backend</th><th>Device</th><th>Status</th></tr></thead>
+                <tbody></tbody>
+            </table>
+        </div>
+        <div class="card">
+            <h2>Available Voices (OpenAI Mapped)</h2>
+            <table id="voices-table">
+                <thead><tr><th>OpenAI Name</th><th>Kokoro Voice</th></tr></thead>
+                <tbody></tbody>
+            </table>
+        </div>
+        <div class="card full">
+            <h2>GPU Status (nvidia-smi)</h2>
+            <button class="refresh-btn" onclick="fetchNvidiaSmi()">Refresh</button>
+            <div id="nvidia-smi">Loading...</div>
+        </div>
+        <div class="card full">
+            <h2>Service Logs (Last 100 Lines)</h2>
+            <button class="refresh-btn" onclick="fetchLogs()">Refresh</button>
+            <div id="log-container">Loading...</div>
+        </div>
+    </div>
+    <script>
+        function addRow(table, values) {
+            const row = table.insertRow();
+            for (const value of values) row.insertCell().textContent = value;
+            return row;
+        }
+
+        async function fetchHealth() {
+            const table = document.querySelector('#models-table tbody');
+            try {
+                const r = await fetch('/health');
+                const d = await r.json();
+                const ready = r.ok && (d.ready ?? (d.status === 'ok'));
+                table.replaceChildren();
+                for (const [name, backend, device] of [
+                    ['Kokoro TTS', d.tts_backend, d.tts_device],
+                    ['Whisper STT', d.stt_backend, d.stt_device],
+                ]) {
+                    const active = ready && backend && backend !== 'none';
+                    const row = addRow(table, [name, backend ?? 'N/A', device ?? 'N/A',
+                        active ? 'active' : ready ? 'not reported' : (d.status === 'ok' ? 'not ready' : d.status ?? 'not ready')]);
+                    row.cells[3].className = active ? 'badge badge-green' : 'badge badge-yellow';
+                }
+            } catch {
+                table.replaceChildren();
+                addRow(table, ['Health status unavailable']);
+            }
+        }
+
+        async function fetchVoices() {
+            const table = document.querySelector('#voices-table tbody');
+            try {
+                const r = await fetch('/v1/audio/voices');
+                const d = await r.json();
+                table.replaceChildren();
+                for (const voice of Object.entries(d.openai_mapped)) addRow(table, voice);
+            } catch {
+                table.replaceChildren();
+                addRow(table, ['Voices unavailable']);
+            }
+        }
+
+        async function fetchLogs() {
+            const container = document.getElementById('log-container');
+            try {
+                const r = await fetch('/api/logs');
+                const d = await r.json();
+                container.textContent = d.logs.join('\n');
+                container.scrollTop = container.scrollHeight;
+            } catch {
+                container.textContent = 'Logs unavailable';
+            }
+        }
+
+        async function fetchNvidiaSmi() {
+            const el = document.getElementById('nvidia-smi');
+            try {
+                const r = await fetch('/api/nvidia-smi');
+                const d = await r.json();
+                el.textContent = d.output || d.error || 'nvidia-smi not available';
+            } catch {
+                el.textContent = 'nvidia-smi not available';
+            }
+        }
+
+        Promise.all([fetchHealth(), fetchVoices(), fetchLogs(), fetchNvidiaSmi()]);
+        setInterval(fetchLogs, 5000);
+        setInterval(fetchNvidiaSmi, 5000);
+    </script>
+</body>
+</html>

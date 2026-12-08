@@ -1,0 +1,186 @@
+The Rust speech endpoint uses this CUDA worker and the provisioned Kokoro
+graph, tokenizer and voice assets. If upgrading an existing preview, rebuild
+the worker with build.sh; the staged graph and voice files need no re-export.
+Python is only needed for initial asset export, not inference.
+
+Spanish (ef_dora), French (ff_siwis), Hindi (hf_alpha), Italian (if_sara)
+and Brazilian Portuguese (pf_dora) are opt-in preview voices. With
+LIBTORCH_ROOT set as for the English build, run from the repository root:
+
+  bash rust-service/native/kokoro/build.sh "$assets/kokoro-worker"
+  bash rust-service/native/kokoro/provision-voice.sh "$assets" ef_dora
+  bash rust-service/native/kokoro/provision-voice.sh "$assets" ff_siwis
+  bash rust-service/native/kokoro/provision-voice.sh "$assets" hf_alpha
+  bash rust-service/native/kokoro/provision-voice.sh "$assets" if_sara
+  bash rust-service/native/kokoro/provision-voice.sh "$assets" pf_dora
+
+The script downloads and verifies the pinned voice or accepts a local
+.pt file as its third argument for offline use. It also verifies the
+exported voice bytes. There is no GPU use during provisioning. The
+provision-spanish.sh entry point still accepts the asset directory and
+optional local ef_dora.pt. At runtime these voices require libespeak-ng.so.1
+and its voice data. The frontend follows the reference's tied IPA and
+punctuation conventions, but the system eSpeak version can differ from
+Python's bundled version. The Japanese and Mandarin frontends below use
+separate runtime assets.
+
+French and Italian comparison (system eSpeak 1.51 vs. Python reference):
+two requests per language, with identical input and voice, run sequentially
+under the repository GPU lock. Each pair returned 24 kHz mono PCM WAV with
+the same duration (French 4.325 s and 3.775 s; Italian 3.750 s and 3.300 s).
+Whisper returned matching transcripts per pair, but rendered "de croissants"
+for "deux croissants" and "nocchi" for "gnocchi" on both implementations.
+This check does not establish whether these are synthesis or recognition
+errors, nor establish pronunciation or prosody parity.
+
+Hindi and Brazilian Portuguese comparison: tied IPA from system eSpeak 1.51
+matched Misaki 0.9.4's phonemes on two fixtures per language after the
+wrapper's punctuation restoration and tie normalization. This covered
+Devanagari with danda, and Portuguese nasal vowels and diphthongs. Sequential
+locked HTTP requests to Python and Rust returned 200 and mono 24 kHz PCM WAV;
+paired durations matched (Hindi 5.050 s and 3.950 s; Portuguese 3.575 s and
+3.450 s). Whisper produced the same words per pair, but rendered Hindi
+“लौटकर” as “लोट कर” on both, with minor punctuation/orthography differences.
+This is not a general text-normalization, pronunciation, or prosody claim.
+
+Japanese is available as a bounded opt-in frontend; see JAPANESE-USAGE.txt
+for runtime provisioning and coverage. In the initial feasibility run,
+Kokoro 0.9.4 called Misaki 0.9.4's default
+JAG2P, which selects Cutlet (fugashi/MeCab + UniDic), not JAG2P's
+alternate pyopenjtalk frontend. pyopenjtalk is an import dependency even
+on the default path. System eSpeak 1.51 emitted “Chinese letter” in
+place of kanji in the test sentences; it is not a substitute.
+
+The comparison staged full UniDic 3.1.0 (2021-08-31; ZIP SHA-256
+638718c4c63625ab300de4c92c67925d54c0e9e3830009eaa992f29819d59c43).
+Native Ubuntu MeCab 0.996-14ubuntu4 loaded it and produced readings
+such as キョー, ワ and トーキョー for 今日は東京. It does not produce
+Kokoro phonemes. For example, the reference converted 3枚 to さん枚
+before MeCab, grouped 行きます, and dropped Japanese full stops on these
+fixtures. The remaining blocker is a native equivalent of Cutlet's
+width and number normalization, word grouping, kana mapping and
+punctuation/spacing, followed by same-token and same-input HTTP comparison.
+
+The pinned jf_alpha.pt verified at revision f3ff3571791e39611d31c381e3a41a3af07b4987
+(SHA-256 1bf4c9dc69e45ee46183b071f4db766349aac5592acbcfeaf051018048a5d787)
+and exported successfully offline. The reference-only GPU HTTP baseline
+returned 200 and 24 kHz WAV for each fixture (not a Rust audio comparison):
+
+  今日は東京へ行きます。             2.450 s
+  切手を3枚買いました。             2.600 s
+  「新しい学校」はどこですか？      2.850 s
+  ＡＩでニュースを読みます。        2.350 s
+
+With hexgrad/Kokoro-82M, Kokoro 0.9.4 selects
+Misaki 0.9.4 ZHG2P(version=None), whose frontend is the legacy path:
+cn2an number expansion, punctuation mapping, Jieba segmentation, contextual
+pypinyin TONE3 with neutral tone 5, then Misaki's pinyin-to-IPA and tone
+mapping. It does not apply the separate version 1.1 tone-sandhi pipeline.
+For example, 你好 is ni3 hao3, 不对 is bu4 dui4, and 一样 is yi1 yang4.
+Adding ordinary tone sandhi here would change the reference token stream.
+
+The comparison staged jieba 0.42.1, pypinyin 0.55.0, cn2an 0.5.23,
+proces 0.1.7 and ordered-set 4.1.0 in an isolated Python reference.
+Jieba's dict.txt SHA-256 was
+7197c3211ddd98962b036cdf40324d1ea2bfaa12bd028e68faa70111a88e12a8.
+jieba-rs 0.7.4 with that dictionary matched the fixture boundaries after
+reference number expansion. Adding pinyin 0.11.0's per-character
+readings did not match: 银行行长 became yin2 xing2 xing2 zhang3 instead
+of yin2 hang2 hang2 zhang3, and 重庆 began zhong4 instead of chong2.
+System eSpeak 1.51 cmn emitted English fallback for parts of the fixtures
+and did not produce compatible phonemes. The working frontend below uses
+phrase lookup (including subphrases within Jieba words; 银行行长 combines
+银行 and 行长), cn2an-compatible expansion, and the legacy IPA mapping.
+
+Pinned zf_xiaobei.pt verified at revision f3ff3571791e39611d31c381e3a41a3af07b4987
+(SHA-256 9b76be63dab4f4f96962030acc0126a9aee9728608fbbe115e2b58a2bd504df6)
+and exported offline. Sequential Python and Rust HTTP runs under the GPU
+lock matched status (200), mono 24 kHz PCM WAV, and duration:
+
+  银行行长行走。              2.950 s
+  重庆的重量很重要。          3.400 s
+  你好，很好，不对，一样。      3.275 s
+  小明买了3.5公斤苹果。       4.000 s
+  音乐会结束后，我们一起去快乐地散步。  5.200 s
+
+Optional Mandarin voice and frontend
+------------------------------------
+
+The separate Cargo project in native/kokoro/mandarin adds native number
+expansion, Jieba segmentation, longest-valid contextual phrase lookup
+within each Jieba word, and legacy syllable-to-IPA conversion. The
+per-character table is only a fallback after phrase resolution. The runtime
+needs only the Rust executable and exported data, not Python or a GPU.
+
+Build from the repository root:
+
+  m=rust-service/native/kokoro/mandarin
+  cargo build --locked --release --manifest-path "$m/Cargo.toml" \
+    --target-dir rust-service/target/mandarin-build
+
+For provisioning, first stage the archives in export-requirements.txt in
+a local wheelhouse. Use a Python environment with setuptools and wheel:
+
+  python -m pip install --no-index --find-links "$wheelhouse" \
+    --no-build-isolation --no-deps --require-hashes -r "$m/export-requirements.txt"
+
+Use a fresh export environment, not the running server's environment.
+Stage these notices in a local directory under the specified filenames:
+
+  JIEBA-LICENSE: fxsjy/jieba tag v0.42.1, LICENSE
+  IPA-LICENSE: stefantaubert/pinyin-to-ipa commit
+    5fecfd06b3b1eed1a2cf577ecd731e5fae966e18, LICENSE
+  PINYIN-DATA-LICENSE: mozillazg/pinyin-data commit
+    fa9761fff402f8560196b1ba085c437c52b56d7c, LICENSE
+  PHRASE-DATA-LICENSE: mozillazg/phrase-pinyin-data commit
+    cee0ed6e6e4898580cafd2bd5e3723e20b214aa0, LICENSE
+
+The exporter checks the notice hashes and copies them alongside output
+together with the package notices. Provisioning is offline and verifies
+the exact generated tables against data.sha256 before installing them:
+
+  KOKORO_EXPORT_PYTHON="$python_executable" \
+    bash "$m/provision.sh" "$notices" "$new_asset_dir"
+
+Enable zf_xiaobei in the Kokoro asset root used by the service:
+
+  mkdir -p "$assets/mandarin"
+  bash rust-service/native/kokoro/provision-voice.sh "$assets" zf_xiaobei
+  install -m 700 rust-service/target/mandarin-build/release/kokoro-mandarin \
+    "$assets/mandarin/kokoro-mandarin"
+  ln -s "$(realpath -- "$new_asset_dir")" "$assets/mandarin/data"
+
+Use a fresh mandarin/data path. Staging verifies the data checksums and
+copies the frontend executable, but links the data directory in place.
+
+Interface: kokoro-mandarin ASSET_DIRECTORY reads one UTF-8 request from
+stdin through EOF (at most 4096 Unicode scalar values) and writes raw
+UTF-8 IPA without a terminator to stdout. On an unsupported reading it
+exits with status 2. HTTP synthesis is limited to one window of 1–510 raw
+phoneme scalars, with at least one recognized model token. Unsupported
+readings, empty token streams, and larger windows return HTTP 422.
+
+compare-reference.py checked 14 exact UTF-8 phoneme matches, 10 new:
+contextual readings (音乐会, 长大, 朝阳), dates, Celsius, percentages,
+fractions, decimals, leading zeroes, full-width digits and mixed text.
+The worker preserves non-Han passthrough like Python; that does not
+guarantee every character maps to a Kokoro token. Number handling for
+ASCII/full-width digits is covered, not all Unicode digit scripts.
+Arbitrary-text segmentation and pronunciation are not qualified. WAV
+replay compares format and reports duration, not individual samples.
+
+The English preview retains the 4096-character request limit. Speech that
+fits in one model window uses the original single-utterance path. Longer
+speech is split on nearby eSpeak clause boundaries or between words when
+possible, then rendered in order with one graph load and encoded as one
+response. This does not qualify pronunciation or timing parity with Misaki.
+
+To run all opt-in HTTP regressions from the repository root, point
+TTS_SST_KOKORO_WORKER, TTS_SST_KOKORO_GRAPH, TTS_SST_KOKORO_VOICES and
+TTS_SST_KOKORO_TOKENIZER to the staged assets, including af_alloy.bin,
+ef_dora.bin, ff_siwis.bin, hf_alpha.bin, if_sara.bin, pf_dora.bin,
+jf_alpha.bin and zf_xiaobei.bin, the two frontend data directories, and
+the rebuilt worker:
+
+  flock -n . cargo test --locked --manifest-path rust-service/Cargo.toml \
+    --test speech -- --include-ignored --test-threads=1 --nocapture
