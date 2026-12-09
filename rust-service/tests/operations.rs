@@ -1,3 +1,5 @@
+#[path = "../src/metrics.rs"]
+mod metrics;
 #[path = "../src/operations.rs"]
 mod operations;
 

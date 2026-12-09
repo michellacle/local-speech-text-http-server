@@ -1,5 +1,6 @@
-use axum::{Json, Router, extract::State, response::Html, routing::get};
+use axum::{Json, Router, extract::State, http::{StatusCode, header}, response::{IntoResponse, Html, Response}, routing::get};
 use serde::Serialize;
+use serde_json::json;
 use std::{
     collections::VecDeque,
     io,
@@ -29,6 +30,8 @@ pub(super) fn router_with_probe(command: fn() -> Command, deadline: Duration) ->
     Router::new()
         .route("/", get(dashboard))
         .route("/api/logs", get(logs))
+        .route("/api/metrics", get(metrics_json))
+        .route("/metrics", get(metrics_prometheus))
         .route("/api/nvidia-smi", get(nvidia_smi))
         .with_state(Probe {
             command,
@@ -63,6 +66,37 @@ async fn logs() -> Json<Logs> {
             .iter()
             .cloned()
             .collect(),
+    })
+}
+
+async fn metrics_json() -> Json<serde_json::Value> {
+    let snapshot = crate::metrics::snapshot();
+    Json(json!({
+        "window_seconds": snapshot.window_seconds,
+        "tts": summary_json(&snapshot.tts),
+        "stt": summary_json(&snapshot.stt),
+    }))
+}
+
+async fn metrics_prometheus() -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+        crate::metrics::prometheus(),
+    )
+        .into_response()
+}
+
+fn summary_json(summary: &crate::metrics::MetricSummary) -> serde_json::Value {
+    json!({
+        "requests": summary.requests,
+        "successes": summary.successes,
+        "failures": summary.failures,
+        "audio_seconds": summary.audio_seconds,
+        "processing_seconds": summary.processing_seconds,
+        "output_bytes": summary.bytes,
+        "average_latency_seconds": summary.average_latency_seconds,
+        "average_realtime_factor": summary.average_realtime_factor,
     })
 }
 
@@ -113,4 +147,37 @@ async fn run_probe(mut command: Command) -> io::Result<String> {
     // Like the reference endpoint, return stdout even on a nonzero exit.
     child.wait().await?;
     Ok(String::from_utf8_lossy(&output).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::metrics::{MetricKind, Metrics};
+
+    #[test]
+    fn rolling_metrics_report_average_latency_and_realtime_factor() {
+        let metrics = Metrics::new_for_test();
+        metrics.record(MetricKind::Tts, true, 2.0, 10.0, 100);
+        metrics.record(MetricKind::Tts, true, 4.0, 20.0, 200);
+
+        let snapshot = metrics.snapshot();
+        let tts = &snapshot.tts;
+        assert_eq!(tts.requests, 2);
+        assert_eq!(tts.successes, 2);
+        assert_eq!(tts.failures, 0);
+        assert!((tts.average_latency_seconds - 3.0).abs() < f64::EPSILON);
+        assert!((tts.average_realtime_factor - 5.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn prometheus_output_exposes_tts_and_stt_rolling_metrics() {
+        let metrics = Metrics::new_for_test();
+        metrics.record(MetricKind::Tts, true, 1.0, 5.0, 10);
+        metrics.record(MetricKind::Stt, true, 0.5, 2.0, 0);
+
+        let output = metrics.prometheus();
+        assert!(output.contains("tts_rolling_average_latency_seconds 1"));
+        assert!(output.contains("stt_rolling_average_latency_seconds 0.5"));
+        assert!(output.contains("tts_rolling_realtime_factor 5"));
+        assert!(output.contains("stt_rolling_realtime_factor 4"));
+    }
 }

@@ -145,7 +145,8 @@ async fn synthesize(State(state): State<Speech>, Json(request): Json<Request>) -
     )
     .await
     {
-        Ok(Ok(bytes)) => {
+        Ok(Ok((bytes, audio_seconds))) => {
+            crate::metrics::record_tts(true, start.elapsed().as_secs_f64(), audio_seconds, bytes.len());
             crate::operations::record_log(format!(
                 "TTS: backend=cuda voice={voice} format={} bytes={} elapsed={:.2}s",
                 request.response_format,
@@ -333,7 +334,7 @@ async fn render(
     voice: &std::path::Path,
     language: &str,
     encoder: Option<(&str, &str)>,
-) -> Result<Vec<u8>, RenderError> {
+) -> Result<(Vec<u8>, f64), RenderError> {
     const MAX_TOKENS: usize = 510;
     let style_from_raw = matches!(language, "ja" | "zh");
     let use_espeak_wrapper = !style_from_raw && !matches!(language, "en-us" | "en-gb");
@@ -452,8 +453,9 @@ async fn render(
     if pcm.is_empty() || pcm.len() % 2 != 0 {
         return Err("worker returned invalid PCM".into());
     }
+    let audio_seconds = pcm.len() as f64 / (24_000.0 * 2.0);
     if request.response_format == "pcm" {
-        return Ok(pcm);
+        return Ok((pcm, audio_seconds));
     }
     if let Some((codec, container)) = encoder {
         let mut ffmpeg = Command::new("ffmpeg");
@@ -480,7 +482,7 @@ async fn render(
         } else {
             12 * 1024 * 1024
         };
-        return Ok(run(ffmpeg, &pcm, max_encoded).await?);
+        return Ok((run(ffmpeg, &pcm, max_encoded).await?, audio_seconds));
     }
     let size = u32::try_from(pcm.len())?;
     let mut wav = b"RIFF".to_vec();
@@ -488,7 +490,7 @@ async fn render(
     wav.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0\xc0]\0\0\x80\xbb\0\0\x02\0\x10\0data");
     wav.extend_from_slice(&size.to_le_bytes());
     wav.extend_from_slice(&pcm);
-    Ok(wav)
+    Ok((wav, audio_seconds))
 }
 
 async fn run(command: Command, input: &[u8], max_output: u64) -> std::io::Result<Vec<u8>> {

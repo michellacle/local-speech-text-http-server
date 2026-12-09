@@ -2,6 +2,7 @@ use axum::{Json, Router, routing::get};
 use serde_json::{Value, json};
 
 mod health;
+pub mod metrics;
 pub mod operations;
 mod speech;
 pub mod transcription;

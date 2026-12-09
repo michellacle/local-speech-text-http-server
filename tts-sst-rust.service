@@ -21,6 +21,7 @@ Environment=TTS_SST_KOKORO_TOKENIZER=/opt/tts_sst_rust/kokoro/tokenizer.json
 Environment=TTS_SST_WHISPER_WORKER=/opt/tts_sst_rust/whisper/whisper-worker
 Environment=TTS_SST_WHISPER_MODEL=/opt/tts_sst_rust/whisper/model
 Environment=LD_LIBRARY_PATH=/opt/tts_sst_rust/whisper/lib:/opt/tts_sst_rust/kokoro:/home/gpus/kokoro-env/lib/python3.12/site-packages/torch/lib
+Environment=TTS_SST_METRICS_PATH=/opt/tts_sst_rust/metrics.jsonl
 
 [Install]
 WantedBy=multi-user.target

@@ -187,9 +187,10 @@ async fn transcribe(
             "Invalid native STT response.",
         );
     };
+    let elapsed = start.elapsed().as_secs_f64();
+    crate::metrics::record_stt(true, elapsed, duration, 0);
     crate::operations::record_log(format!(
-        "STT: backend=cuda lang={language} prob={language_probability:.2} duration={duration:.1}s elapsed={:.2}s",
-        start.elapsed().as_secs_f64()
+        "STT: backend=cuda lang={language} prob={language_probability:.2} duration={duration:.1}s elapsed={elapsed:.2}s"
     ));
     if upload.verbose {
         Json(json!({"text": text, "language": language, "language_probability": language_probability, "duration": duration})).into_response()
