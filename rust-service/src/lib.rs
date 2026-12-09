@@ -1,5 +1,6 @@
-use axum::{Json, Router, routing::get};
+use axum::{Json, Router, extract::Request, middleware::{self, Next}, response::Response, routing::get};
 use serde_json::{Value, json};
+use std::time::Instant;
 
 mod health;
 pub mod metrics;
@@ -27,6 +28,22 @@ pub fn router_with_speech_and_readiness(
         .merge(health::router_with_readiness(worker, advertise_ready))
         .merge(operations::router())
         .merge(transcription::router())
+        .layer(middleware::from_fn(observe_audio_failures))
+}
+
+async fn observe_audio_failures(request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_owned();
+    let start = Instant::now();
+    let response = next.run(request).await;
+    if response.status().is_client_error() || response.status().is_server_error() {
+        let latency = start.elapsed().as_secs_f64();
+        if path == "/v1/audio/speech" {
+            metrics::record_tts(false, latency, 0.0, 0);
+        } else if path == "/v1/audio/transcriptions" {
+            metrics::record_stt(false, latency, 0.0, 0);
+        }
+    }
+    response
 }
 
 pub use speech::Config as SpeechConfig;
