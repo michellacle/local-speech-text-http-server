@@ -4,3 +4,6 @@ __pycache__/
 *.service
 venv
 /rust-service/target/
+spikes/kokoro/.scratch/
+spikes/whisper/.scratch/
+!tts-sst-rust.service

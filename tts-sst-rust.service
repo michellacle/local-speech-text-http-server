@@ -1,0 +1,26 @@
+[Unit]
+Description=Rust TTS/STT Preview Server
+After=network.target
+
+[Service]
+Type=simple
+User=tts_sst
+Group=tts_sst
+SupplementaryGroups=gpus
+WorkingDirectory=/opt/tts_sst_rust
+ExecStart=/opt/tts_sst_rust/tts-sst-rust
+Restart=on-failure
+RestartSec=5
+Environment=TTS_SST_RUST_ADDR=0.0.0.0:8880
+Environment=TTS_SST_RUST_ALLOW_NON_LOOPBACK=true
+Environment=TTS_SST_RUST_READY=true
+Environment=TTS_SST_KOKORO_WORKER=/opt/tts_sst_rust/kokoro/kokoro-worker
+Environment=TTS_SST_KOKORO_GRAPH=/opt/tts_sst_rust/kokoro/kokoro-trace.pt
+Environment=TTS_SST_KOKORO_VOICES=/opt/tts_sst_rust/kokoro
+Environment=TTS_SST_KOKORO_TOKENIZER=/opt/tts_sst_rust/kokoro/tokenizer.json
+Environment=TTS_SST_WHISPER_WORKER=/opt/tts_sst_rust/whisper/whisper-worker
+Environment=TTS_SST_WHISPER_MODEL=/opt/tts_sst_rust/whisper/model
+Environment=LD_LIBRARY_PATH=/opt/tts_sst_rust/whisper/lib:/opt/tts_sst_rust/kokoro:/home/gpus/kokoro-env/lib/python3.12/site-packages/torch/lib
+
+[Install]
+WantedBy=multi-user.target

@@ -22,10 +22,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(error) => return Err(error.into()),
     };
     let address = std::net::SocketAddr::from_str(&address)?;
-    if !address.ip().is_loopback() {
-        return Err("the unqualified Rust preview may only listen on loopback".into());
+    let allow_non_loopback = std::env::var("TTS_SST_RUST_ALLOW_NON_LOOPBACK")
+        .map(|value| value == "true")
+        .unwrap_or(false);
+    if !address.ip().is_loopback() && !allow_non_loopback {
+        return Err(
+            "the Rust preview may only listen on loopback unless TTS_SST_RUST_ALLOW_NON_LOOPBACK=true"
+                .into(),
+        );
     }
     let speech = speech_config()?;
+    let advertise_ready = std::env::var("TTS_SST_RUST_READY")
+        .map(|value| value == "true")
+        .unwrap_or(false);
     let listener = tokio::net::TcpListener::bind(address).await?;
     let message = format!(
         "Rust migration preview listening on {}",
@@ -33,6 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     eprintln!("{message}");
     tts_sst_rust::operations::record_log(message);
-    axum::serve(listener, tts_sst_rust::router_with_speech(speech)).await?;
+    let router = tts_sst_rust::router_with_speech_and_readiness(speech, advertise_ready);
+    axum::serve(listener, router).await?;
     Ok(())
 }

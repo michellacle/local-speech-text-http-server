@@ -11,12 +11,19 @@ pub fn router() -> Router {
 }
 
 pub fn router_with_speech(config: Option<speech::Config>) -> Router {
+    router_with_speech_and_readiness(config, false)
+}
+
+pub fn router_with_speech_and_readiness(
+    config: Option<speech::Config>,
+    advertise_ready: bool,
+) -> Router {
     let worker = config.as_ref().map(|config| config.worker.clone());
     Router::new()
         .route("/v1/models", get(list_models))
         .route("/v1/audio/voices", get(list_voices))
         .merge(speech::router(config))
-        .merge(health::router(worker))
+        .merge(health::router_with_readiness(worker, advertise_ready))
         .merge(operations::router())
         .merge(transcription::router())
 }

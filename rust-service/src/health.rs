@@ -6,14 +6,16 @@ use tokio::sync::Semaphore;
 #[derive(Clone)]
 struct Probe {
     worker: Option<PathBuf>,
+    advertise_ready: bool,
     slot: Arc<Semaphore>,
 }
 
-pub fn router(worker: Option<PathBuf>) -> Router {
+pub fn router_with_readiness(worker: Option<PathBuf>, advertise_ready: bool) -> Router {
     Router::new()
         .route("/health", get(health))
         .with_state(Probe {
             worker,
+            advertise_ready,
             slot: Arc::new(Semaphore::new(1)),
         })
 }
@@ -21,7 +23,11 @@ pub fn router(worker: Option<PathBuf>) -> Router {
 async fn health(State(probe): State<Probe>) -> (StatusCode, Json<Value>) {
     let (available, detail) = if let Some(worker) = probe.worker {
         let Ok(_permit) = probe.slot.try_acquire() else {
-            return report(false, "CUDA kernel probe already running");
+            return report(
+                false,
+                "CUDA kernel probe already running",
+                probe.advertise_ready,
+            );
         };
         match tokio::time::timeout(
             Duration::from_secs(5),
@@ -42,15 +48,20 @@ async fn health(State(probe): State<Probe>) -> (StatusCode, Json<Value>) {
     } else {
         (false, "CUDA kernel probe is not configured")
     };
-    report(available, detail)
+    report(available, detail, probe.advertise_ready)
 }
 
-fn report(available: bool, detail: &str) -> (StatusCode, Json<Value>) {
+fn report(available: bool, detail: &str, advertise_ready: bool) -> (StatusCode, Json<Value>) {
+    let ready = advertise_ready && available;
     (
-        StatusCode::SERVICE_UNAVAILABLE,
+        if ready {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
         Json(json!({
-            "status": "preview",
-            "ready": false,
+            "status": if ready { "ok" } else { "preview" },
+            "ready": ready,
             "gpu": {"available": available, "detail": detail}
         })),
     )
