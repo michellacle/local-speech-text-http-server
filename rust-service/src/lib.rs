@@ -4,6 +4,7 @@ use std::time::Instant;
 
 mod health;
 pub mod metrics;
+mod worker;
 pub mod operations;
 mod speech;
 pub mod transcription;

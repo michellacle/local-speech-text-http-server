@@ -5,6 +5,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use crate::worker::{TtsRequest, TtsWorkerManager};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -33,6 +34,7 @@ pub struct Config {
 struct Speech {
     config: Option<Config>,
     slot: Arc<Semaphore>,
+    worker: TtsWorkerManager,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +64,7 @@ pub fn router(config: Option<Config>) -> Router {
         .with_state(Speech {
             config,
             slot: Arc::new(Semaphore::new(1)),
+            worker: TtsWorkerManager::default(),
         })
 }
 
@@ -141,7 +144,7 @@ async fn synthesize(State(state): State<Speech>, Json(request): Json<Request>) -
     let start = Instant::now();
     match timeout(
         Duration::from_secs(30),
-        render(&config, &request, &voice_file, language, encoder),
+        render(&config, &state.worker, &request, &voice_file, language, encoder),
     )
     .await
     {
@@ -186,6 +189,7 @@ async fn synthesize(State(state): State<Speech>, Json(request): Json<Request>) -
         }
         Err(_) => {
             eprintln!("Native speech exceeded its deadline");
+            state.worker.reset().await;
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Native TTS synthesis timed out.",
@@ -330,6 +334,7 @@ async fn english_ipa(input: &str, language: &str) -> Result<String, RenderError>
 
 async fn render(
     config: &Config,
+    persistent_worker: &TtsWorkerManager,
     request: &Request,
     voice: &std::path::Path,
     language: &str,
@@ -404,15 +409,9 @@ async fn render(
         }
         return Err("Preview requires recognized phoneme tokens".into());
     }
-    let mut worker = Command::new(&config.worker);
-    worker
-        .arg(&config.graph)
-        .arg(voice)
-        .arg(request.speed.to_string());
     let long = ids.len() > MAX_TOKENS;
-    let mut stdin = String::new();
+    let mut token_stream = String::new();
     if long {
-        worker.arg("--chunks");
         let space = vocab
             .get(" ")
             .and_then(|v| v.as_u64())
@@ -423,8 +422,6 @@ async fn render(
             let end = if limit == ids.len() {
                 limit
             } else {
-                // Prefer a nearby clause end, then a word boundary. If a
-                // single word fills the window, keep all of it by hard-splitting.
                 let nearest_clause = clause_ends.partition_point(|&i| i <= limit);
                 nearest_clause
                     .checked_sub(1)
@@ -434,9 +431,9 @@ async fn render(
                     .unwrap_or(limit)
             };
             for id in &ids[start..end] {
-                write!(stdin, "{id} ")?;
+                write!(token_stream, "{id} ")?;
             }
-            stdin.push_str("0\n");
+            token_stream.push_str("0\n");
             start = end;
             while ids.get(start) == Some(&space) {
                 start += 1;
@@ -444,12 +441,24 @@ async fn render(
         }
     } else {
         if style_from_raw {
-            worker.arg("--style-length").arg(raw_count.to_string());
+            token_stream.push_str(&format!("--style-length {} ", raw_count));
         }
-        worker.args(ids.iter().map(u64::to_string));
+        for id in &ids {
+            write!(token_stream, "{id} ")?;
+        }
+        token_stream.push_str("0\n");
     }
-    let max_pcm = 24_000 * 2 * if long { 30 * 60 } else { 180 };
-    let pcm = run(worker, stdin.as_bytes(), max_pcm).await?;
+    let pcm = persistent_worker
+        .request(
+            &config.worker,
+            &config.graph,
+            &TtsRequest {
+                voice: voice.to_string_lossy().into_owned(),
+                speed: request.speed,
+                tokens: token_stream,
+            },
+        )
+        .await?;
     if pcm.is_empty() || pcm.len() % 2 != 0 {
         return Err("worker returned invalid PCM".into());
     }
@@ -478,7 +487,7 @@ async fn render(
             "pipe:1",
         ]);
         let max_encoded = if long {
-            max_pcm + 1024 * 1024
+            (24_000 * 2 * if long { 30 * 60 } else { 180 }) + 1024 * 1024
         } else {
             12 * 1024 * 1024
         };

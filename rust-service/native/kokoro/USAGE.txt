@@ -3,6 +3,23 @@ graph, tokenizer and voice assets. If upgrading an existing preview, rebuild
 the worker with build.sh; the staged graph and voice files need no re-export.
 Python is only needed for initial asset export, not inference.
 
+Persistent native worker protocol
+----------------------------------
+The worker also supports a persistent CUDA process. Start it with:
+
+  kokoro-worker --server GRAPH
+
+It loads GRAPH once, then reads zero or more requests from stdin. Each request
+is a little-endian u32 payload length followed by that many UTF-8 bytes. The
+payload consists of three newline-separated parts: the voice binary path, the
+speed (0.25 through 4), and a whitespace-separated numeric token stream. Each
+utterance in the stream ends with token 0; multiple utterances are rendered in
+order and concatenated. The worker replies with a little-endian u64 PCM byte
+length followed by signed 16-bit little-endian mono PCM, then flushes stdout.
+Frames larger than 16 MiB, truncated frames, invalid UTF-8, invalid fields,
+and incomplete utterances make the worker exit nonzero. EOF between frames is
+a clean shutdown. Existing one-shot and --chunks modes are unchanged.
+
 Spanish (ef_dora), French (ff_siwis), Hindi (hf_alpha), Italian (if_sara)
 and Brazilian Portuguese (pf_dora) are opt-in preview voices. With
 LIBTORCH_ROOT set as for the English build, run from the repository root:

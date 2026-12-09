@@ -49,7 +49,9 @@ cargo run --locked --manifest-path rust-service/Cargo.toml
 
 The provisioning step uses Python to export the pinned model and default
 `alloy` voice; the running preview uses Rust, LibTorch CUDA, eSpeak NG, and
-FFmpeg without launching Python. Run the replay `--case tts-wav` against it.
+FFmpeg without launching Python. The Kokoro and Whisper native workers are
+persistent server processes: the first request pays model startup cost, while
+later requests reuse the resident CUDA model. Run the replay `--case tts-wav` against it.
 All six audio formats are implemented. The preview synthesizes long requests
 in chunks, up to the 4,096-character request limit. English is available with
 provisioned English voices. To enable the optional Spanish (`ef_dora`), French

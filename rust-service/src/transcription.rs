@@ -5,11 +5,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use crate::worker::SttWorkerManager;
 use serde_json::json;
 use std::{
     io,
     path::PathBuf,
-    process::{ExitStatus, Stdio},
+    process::Stdio,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -35,6 +36,7 @@ pub struct Config {
 struct Transcription {
     config: Option<Config>,
     slot: Arc<Semaphore>,
+    worker: SttWorkerManager,
 }
 
 pub fn router() -> Router {
@@ -56,6 +58,7 @@ pub fn router_with_config(config: Option<Config>) -> Router {
         .with_state(Transcription {
             config,
             slot: Arc::new(Semaphore::new(1)),
+            worker: SttWorkerManager::default(),
         })
 }
 
@@ -143,33 +146,18 @@ async fn transcribe(
     };
     let duration = (pcm.len() / 4) as f64 / SAMPLE_RATE as f64;
     let start = Instant::now();
-    let mut inference = Command::new(worker);
-    inference
-        .arg(model)
-        .arg(upload.language.unwrap_or_default());
     let long = pcm.len() > SAMPLE_RATE * 30 * 4;
-    let result = match run(&mut inference, &pcm, 64 * 1024, if long { 120 } else { 60 }).await {
-        Ok(result) => result,
-        Err(ProcessFailure::TimedOut) => {
-            return error(StatusCode::GATEWAY_TIMEOUT, "Native STT timed out.");
-        }
-        Err(ProcessFailure::Exit(status)) if long && status.code() == Some(3) => {
-            return error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Could not safely segment long audio; try a shorter upload.",
-            );
-        }
-        Err(ProcessFailure::Exit(status)) if status.code() == Some(4) => {
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Native STT beam configuration is invalid.",
-            );
-        }
+    let result = match timeout(
+        Duration::from_secs(if long { 120 } else { 60 }),
+        state.worker.request(&worker, &model, upload.language.as_deref().unwrap_or(""), &pcm),
+    )
+    .await
+    {
+        Ok(Ok(result)) => result,
+        Ok(Err(err)) => return error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Native STT inference failed: {err}")),
         Err(_) => {
-            return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Native STT inference failed.",
-            );
+            state.worker.reset().await;
+            return error(StatusCode::GATEWAY_TIMEOUT, "Native STT timed out.");
         }
     };
     let result = String::from_utf8_lossy(&result);
@@ -267,7 +255,7 @@ async fn parse_upload(mut multipart: Multipart) -> Result<Upload, (StatusCode, &
 enum ProcessFailure {
     Io(io::Error),
     OutputLimit,
-    Exit(ExitStatus),
+    Exit,
     TimedOut,
 }
 
@@ -315,7 +303,7 @@ async fn run(
         if status.success() {
             Ok(bytes)
         } else {
-            Err(ProcessFailure::Exit(status))
+            Err(ProcessFailure::Exit)
         }
     })
     .await

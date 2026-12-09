@@ -61,6 +61,18 @@ after checking GPU headroom/no competing compute jobs.
 
 Scope: at most 120 seconds of decoded audio, one in-flight STT request, and a
 25 MiB multipart limit. The one-shot worker loads the model once per request.
+
+For persistent native inference, run `whisper-worker --server MODEL`. The server loads
+MODEL once, then reads zero or more requests from stdin. Each request is framed as:
+`u32le language_byte_length`, that many UTF-8 language bytes (empty for automatic
+detection), `u64le pcm_byte_length`, and that many little-endian float32 PCM bytes.
+Language codes use the same lowercase 2- or 3-letter values as one-shot mode; PCM
+must be nonempty, finite mono 16 kHz float32 audio and is limited to 120 seconds.
+Each response is framed as `u32le response_byte_length` followed by the existing
+UTF-8 payload `language\nprobability\ntext`. The worker flushes each response so a
+client can process requests incrementally. Clean EOF between requests exits zero;
+truncated, malformed, oversized, or invalid frames exit nonzero. The server does
+not emit model diagnostics on stdout.
 On long inputs it commits only closed timestamp segments before the edge of
 a nonfinal window and retries the rest. If no safe boundary is available or
 the 16-window budget is exhausted, HTTP 422 is returned without partial text.

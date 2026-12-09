@@ -14,6 +14,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <sstream>
 #include <string_view>
 #include <tuple>
 #include <vector>
@@ -303,8 +304,152 @@ std::pair<size_t, size_t> commit_timestamped_prefix(
     throw UnsafeBoundary("no complete timestamp segment before window edge");
   return {seek, begin};
 }
+constexpr std::uint32_t max_language_bytes = 16;
+constexpr std::uint64_t max_pcm_bytes = static_cast<std::uint64_t>(max_samples) * sizeof(float);
+
+bool read_exact(char* destination, size_t size) {
+  size_t offset = 0;
+  while (offset < size) {
+    std::cin.read(destination + offset, static_cast<std::streamsize>(size - offset));
+    const auto count = std::cin.gcount();
+    if (count > 0)
+      offset += static_cast<size_t>(count);
+    if (offset == size)
+      return true;
+    if (std::cin.eof())
+      return false;
+    if (!std::cin)
+      throw std::runtime_error("failed reading server frame");
+  }
+  return true;
+}
+
+std::uint32_t read_u32(const std::array<unsigned char, 4>& bytes) {
+  return std::uint32_t(bytes[0]) | (std::uint32_t(bytes[1]) << 8)
+    | (std::uint32_t(bytes[2]) << 16) | (std::uint32_t(bytes[3]) << 24);
+}
+
+std::uint64_t read_u64(const std::array<unsigned char, 8>& bytes) {
+  std::uint64_t value = 0;
+  for (unsigned i = 0; i < bytes.size(); ++i)
+    value |= std::uint64_t(bytes[i]) << (8 * i);
+  return value;
+}
+
+void write_u32(std::uint32_t value) {
+  std::array<unsigned char, 4> bytes{
+    static_cast<unsigned char>(value), static_cast<unsigned char>(value >> 8),
+    static_cast<unsigned char>(value >> 16), static_cast<unsigned char>(value >> 24)};
+  std::cout.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+}
+
+std::vector<float> decode_server_pcm(const std::vector<unsigned char>& bytes) {
+  if (bytes.empty() || bytes.size() % sizeof(float) != 0)
+    throw std::runtime_error("server PCM frame must be nonempty and a multiple of 4 bytes");
+  std::vector<float> pcm(bytes.size() / sizeof(float));
+  for (size_t i = 0; i < pcm.size(); ++i) {
+    const std::uint32_t word = std::uint32_t(bytes[4 * i])
+      | (std::uint32_t(bytes[4 * i + 1]) << 8) | (std::uint32_t(bytes[4 * i + 2]) << 16)
+      | (std::uint32_t(bytes[4 * i + 3]) << 24);
+    std::memcpy(&pcm[i], &word, sizeof(float));
+    if (!std::isfinite(pcm[i]))
+      throw std::runtime_error("non-finite PCM sample");
+  }
+  return pcm;
+}
+
+std::string transcribe(ctranslate2::models::Whisper& whisper,
+                       const ctranslate2::models::WhisperModel& whisper_model,
+                       std::string_view requested, std::vector<float> pcm,
+                       size_t beam, bool condition) {
+  const auto& vocab = whisper_model.get_vocabulary();
+  if (!requested.empty() && (requested.size() < 2 || requested.size() > 3
+      || !std::all_of(requested.begin(), requested.end(), [](char c) { return c >= 'a' && c <= 'z'; })))
+    throw std::runtime_error("invalid Whisper language code");
+  const bool vad = vad_enabled();
+  if (vad) {
+#ifdef WITH_SILERO_VAD
+    pcm = silero::filter(pcm);
+#else
+    throw std::runtime_error("STT_VAD_FILTER requires a Silero-enabled worker build");
+#endif
+  }
+  const bool long_audio = pcm.size() > window_samples;
+  const auto requested_token = "<|" + std::string(requested) + "|>";
+  if (!requested.empty() && !vocab.contains(requested_token))
+    throw std::runtime_error("language token not found in the Whisper model");
+  auto lang = requested.empty() ? std::string{} : requested_token;
+  float probability = 1.0f;
+  if (pcm.empty() && lang.empty()) {
+    const auto encoded = whisper.encode(ctranslate2::StorageView({1, bins, frames}, log_mel({})), false).get();
+    std::tie(lang, probability) = whisper.detect_language(encoded).at(0).get().at(0);
+  }
+  std::string text;
+  const auto first_special = vocab.to_id("<|endoftext|>");
+  const auto first_timestamp = vocab.to_id("<|0.00|>");
+  std::vector<size_t> previous;
+  unsigned windows = 0;
+  for (size_t offset = 0; offset < pcm.size();) {
+    if (++windows > max_windows)
+      throw UnsafeBoundary("timestamp window budget exhausted");
+    if (long_audio && !vad) {
+      const auto nonzero = std::find_if(pcm.begin() + offset, pcm.end(), [](float x) { return x != 0; });
+      if (nonzero == pcm.end() && (!lang.empty() || offset != 0))
+        break;
+      const auto zeros = static_cast<size_t>(nonzero - (pcm.begin() + offset));
+      if (zeros > sample_rate / 2)
+        offset += zeros - sample_rate / 2;
+    }
+    const size_t size = std::min<size_t>(pcm.size() - offset, window_samples);
+    const bool final = offset + size == pcm.size();
+    auto begin = pcm.begin() + offset;
+    const bool exact_silence = std::all_of(begin, begin + size, [](float x) { return x == 0; });
+    const auto mel = log_mel(std::vector<float>(begin, begin + size));
+    const auto encoded = whisper.encode(ctranslate2::StorageView({1, bins, frames}, mel), false).get();
+    if (lang.empty())
+      std::tie(lang, probability) = whisper.detect_language(encoded).at(0).get().at(0);
+    std::vector<size_t> prompt;
+    if (!previous.empty()) {
+      prompt.push_back(vocab.to_id("<|startofprev|>"));
+      prompt.insert(prompt.end(), previous.begin(), previous.end());
+    }
+    prompt.push_back(vocab.to_id("<|startoftranscript|>"));
+    prompt.push_back(vocab.to_id(lang));
+    prompt.push_back(vocab.to_id("<|transcribe|>"));
+    if (final)
+      prompt.push_back(vocab.to_id("<|notimestamps|>"));
+    if (final && exact_silence)
+      break;
+    const auto decoded = generate_with_fallback(whisper, encoded, prompt, beam, first_special);
+    const auto& result = decoded.result;
+    const auto& ids = result.sequences_ids.at(0);
+    const bool no_speech = result.no_speech_prob > no_speech_threshold
+      && decoded.average_logprob <= min_logprob;
+    if (final) {
+      if (long_audio && ids.size() >= max_tokens - prompt.size())
+        throw UnsafeBoundary("final window reached the token budget");
+      if (!no_speech)
+        append_text(text, decode_text(result.sequences.at(0), ids, first_special, 0, ids.size()));
+      break;
+    }
+    const auto [advance, committed] = commit_timestamped_prefix(result, first_special, first_timestamp, text);
+    offset += advance;
+    if (condition && decoded.temperature <= .5f) {
+      previous.insert(previous.end(), ids.begin(), ids.begin() + committed);
+      if (previous.size() > max_previous_tokens)
+        previous.erase(previous.begin(), previous.end() - max_previous_tokens);
+    } else {
+      previous.clear();
+    }
+  }
+  std::ostringstream response;
+  response << lang.substr(2, lang.size() - 4) << '\n' << std::setprecision(9) << probability << '\n' << text;
+  return response.str();
+}
+
 }  // namespace
 
+#if 0
 int main(int argc, char** argv) try {
   using namespace ctranslate2;
   if (argc != 3)
@@ -419,6 +564,79 @@ int main(int argc, char** argv) try {
   }
   std::cout << lang.substr(2, lang.size() - 4) << '\n' << std::setprecision(9)
             << probability << '\n' << text;
+} catch (const UnsafeBoundary& e) {
+  std::cerr << "Whisper native worker: " << e.what() << '\n';
+  return 3;
+} catch (const InvalidBeam& e) {
+  std::cerr << "Whisper native worker: " << e.what() << '\n';
+  return 4;
+} catch (const std::exception& e) {
+  std::cerr << "Whisper native worker: " << e.what() << '\n';
+  return 1;
+}
+#endif
+
+int main(int argc, char** argv) try {
+  using namespace ctranslate2;
+  const bool server = argc == 3 && std::string_view(argv[1]) == "--server";
+  if (!server && argc != 3)
+    throw std::runtime_error("usage: whisper-worker MODEL LANGUAGE (empty for auto); PCM on stdin\n"
+                             "   or: whisper-worker --server MODEL");
+  const std::string model_path = server ? argv[2] : argv[1];
+  const auto beam = configured_beam();
+  const bool condition = env_enabled("STT_CONDITION_ON_PREVIOUS_TEXT", false);
+  set_log_level(LogLevel::Warning);
+  models::ModelLoader loader(model_path);
+  loader.device = Device::CUDA;
+  loader.device_indices = {0};
+  loader.compute_type = ComputeType::FLOAT16;
+  const auto model = loader.load().at(0);
+  if (model->device() != Device::CUDA || model->effective_compute_type() != ComputeType::FLOAT16)
+    throw std::runtime_error("requires CUDA FP16");
+  const auto& whisper_model = dynamic_cast<const models::WhisperModel&>(*model);
+  models::Whisper whisper(model);
+  if (!whisper.is_multilingual() || whisper.n_mels() != bins)
+    throw std::runtime_error("requires the pinned multilingual large-v3 model");
+
+  if (!server) {
+    const auto response = transcribe(whisper, whisper_model, argv[2], read_pcm(), beam, condition);
+    std::cout << response;
+    return 0;
+  }
+  while (true) {
+    if (std::cin.peek() == std::char_traits<char>::eof()) {
+      if (std::cin.eof())
+        return 0;
+      throw std::runtime_error("failed reading server frame");
+    }
+    std::array<unsigned char, 4> language_size_bytes;
+    if (!read_exact(reinterpret_cast<char*>(language_size_bytes.data()), language_size_bytes.size()))
+      throw std::runtime_error("truncated server language length");
+    const auto language_size = read_u32(language_size_bytes);
+    if (language_size > max_language_bytes)
+      throw std::runtime_error("server language frame is oversized");
+    std::string language(language_size, '\0');
+    if (!read_exact(language.data(), language.size()))
+      throw std::runtime_error("truncated server language frame");
+    std::array<unsigned char, 8> pcm_size_bytes;
+    if (!read_exact(reinterpret_cast<char*>(pcm_size_bytes.data()), pcm_size_bytes.size()))
+      throw std::runtime_error("truncated server PCM length");
+    const auto pcm_size = read_u64(pcm_size_bytes);
+    if (pcm_size == 0 || pcm_size > max_pcm_bytes || pcm_size % sizeof(float) != 0)
+      throw std::runtime_error("server PCM frame is oversized or malformed");
+    std::vector<unsigned char> pcm_bytes(static_cast<size_t>(pcm_size));
+    if (!read_exact(reinterpret_cast<char*>(pcm_bytes.data()), pcm_bytes.size()))
+      throw std::runtime_error("truncated server PCM frame");
+    const auto response = transcribe(whisper, whisper_model, language,
+                                     decode_server_pcm(pcm_bytes), beam, condition);
+    if (response.size() > std::numeric_limits<std::uint32_t>::max())
+      throw std::runtime_error("server response is oversized");
+    write_u32(static_cast<std::uint32_t>(response.size()));
+    std::cout.write(response.data(), static_cast<std::streamsize>(response.size()));
+    std::cout.flush();
+    if (!std::cout)
+      throw std::runtime_error("failed writing server response");
+  }
 } catch (const UnsafeBoundary& e) {
   std::cerr << "Whisper native worker: " << e.what() << '\n';
   return 3;
